@@ -13,6 +13,8 @@ from typing import List, Optional, Dict, Any, Union
 from datetime import datetime
 import aiohttp
 import requests
+import unicodedata
+import xml.etree.ElementTree as ET
 
 from .config import MCPConfig
 from .models import (
@@ -115,11 +117,11 @@ class CoinGeckoMCPClient:
                     self.available_tools = tools
                     logger.info(f"Discovered {len(tools)} MCP tools")
                     return True
-            else:
-                # Process failed to start
-                stderr_output = self.mcp_process.stderr.read() if self.mcp_process.stderr else ""
-                logger.error(f"MCP process failed to start: {stderr_output}")
-                return False
+                else:
+                    # Process failed to start
+                    stderr_output = self.mcp_process.stderr.read() if self.mcp_process.stderr else ""
+                    logger.error(f"MCP process failed to start: {stderr_output}")
+                    return False
             
             return False
             
@@ -154,25 +156,25 @@ class CoinGeckoMCPClient:
             # For now, we'll return known CoinGecko MCP tools
             # In a full implementation, this would send a JSON-RPC "tools/list" request
             coingecko_tools = [
-                Tool(
-                    name="get_coin_price",
-                    description="Get current price for a cryptocurrency",
-                    input_schema={"type": "object", "properties": {"coin_id": {"type": "string"}}}
-                ),
-                Tool(
-                    name="get_trending_coins", 
-                    description="Get currently trending cryptocurrencies",
-                    input_schema={"type": "object", "properties": {}}
-                ),
-                Tool(
-                    name="search_coins",
-                    description="Search for cryptocurrencies by name or symbol",
-                    input_schema={"type": "object", "properties": {"query": {"type": "string"}}}
-                ),
-                Tool(
-                    name="get_market_overview",
-                    description="Get global cryptocurrency market overview",
-                    input_schema={"type": "object", "properties": {}}
+            Tool(
+                name="get_coin_price",
+                description="Get current price for a cryptocurrency",
+                input_schema={"type": "object", "properties": {"coin_id": {"type": "string"}}}
+            ),
+            Tool(
+                name="get_trending_coins", 
+                description="Get currently trending cryptocurrencies",
+                input_schema={"type": "object", "properties": {}}
+            ),
+            Tool(
+                name="search_coins",
+                description="Search for cryptocurrencies by name or symbol",
+                input_schema={"type": "object", "properties": {"query": {"type": "string"}}}
+            ),
+            Tool(
+                name="get_market_overview",
+                description="Get global cryptocurrency market overview",
+                input_schema={"type": "object", "properties": {}}
                 ),
                 Tool(
                     name="get_historical_data",
@@ -704,6 +706,27 @@ class CoinGeckoMCPClient:
                     "error": False
                 }
             
+            # Crypto news query
+            elif "news" in question_lower:
+                headlines = await self._fetch_crypto_news()
+                if headlines:
+                    answer_lines = ["📰 **Latest Crypto News Headlines (last 24h)**\n"]
+                    for title, link in headlines:
+                        answer_lines.append(f"- [{title}]({link})")
+                    answer = "\n".join(answer_lines)
+                    return {
+                        "answer": answer,
+                        "data": {"headlines": headlines},
+                        "source": "crypto_news_rss",
+                        "error": False
+                    }
+                else:
+                    return {
+                        "answer": "Sorry, I couldn't fetch the latest crypto news at the moment. Please try again later.",
+                        "source": "crypto_news_rss",
+                        "error": False
+                    }
+            
             else:
                 return {
                     "answer": "I can help you with cryptocurrency price information and trending coins. Try asking about Bitcoin price or trending cryptocurrencies!",
@@ -726,6 +749,9 @@ class CoinGeckoMCPClient:
             btc_data = await self._rest_get_coin_price("bitcoin")
             eth_data = await self._rest_get_coin_price("ethereum")
             market_data = await self._rest_get_market_overview()
+            
+            # Search for recent crypto news related to market movement
+            news_headlines = await self._search_crypto_news_web(direction, question)
             
             # Analyze sentiment based on major coins
             btc_change = btc_data.price_change_percentage_24h or 0
@@ -751,9 +777,19 @@ class CoinGeckoMCPClient:
                 
                 # Key metrics
                 analysis += f"📊 **Current Metrics:**\n"
-                analysis += f"• Bitcoin: ${btc_data.current_price:,.2f} ({btc_change:+.2f}%)\n"
-                analysis += f"• Ethereum: ${eth_data.current_price:,.2f} ({eth_change:+.2f}%)\n"
-                analysis += f"• Total Market Cap: {market_change:+.2f}% (24h)\n\n"
+                bullet = "- "
+                analysis += (
+                    f"{bullet}Bitcoin: ${btc_data.current_price:,.2f} ({btc_change:+.2f}%)\n"
+                    f"{bullet}Ethereum: ${eth_data.current_price:,.2f} ({eth_change:+.2f}%)\n"
+                    f"{bullet}Total Market Cap: {market_change:+.2f}% (24h)\n\n"
+                )
+                
+                # Add recent news if found
+                if news_headlines:
+                    analysis += f"📰 **Recent News Impact:**\n"
+                    for headline in news_headlines[:3]:  # Top 3 headlines
+                        analysis += f"{bullet}[{headline['title']}]({headline['url']})\n"
+                    analysis += "\n"
                 
                 # Potential factors
                 analysis += f"🔍 **Potential Factors:**\n"
@@ -764,6 +800,21 @@ class CoinGeckoMCPClient:
                 
                 analysis += f"💡 **Insight**: Market volatility is normal in crypto. Consider this an opportunity for long-term investors."
                 
+                # Normalize and return
+                analysis = unicodedata.normalize("NFKD", analysis)
+
+                return {
+                    "answer": analysis,
+                    "data": {
+                        "btc": btc_data,
+                        "eth": eth_data,
+                        "market": market_data,
+                        "news": news_headlines
+                    },
+                    "source": "market_analysis",
+                    "error": False
+                }
+            
             else:  # direction == "up"
                 if avg_change > 5:
                     condition = "strong rally"
@@ -780,9 +831,19 @@ class CoinGeckoMCPClient:
                 
                 # Key metrics
                 analysis += f"📊 **Current Metrics:**\n"
-                analysis += f"• Bitcoin: ${btc_data.current_price:,.2f} ({btc_change:+.2f}%)\n"
-                analysis += f"• Ethereum: ${eth_data.current_price:,.2f} ({eth_change:+.2f}%)\n"
-                analysis += f"• Total Market Cap: {market_change:+.2f}% (24h)\n\n"
+                bullet = "- "
+                analysis += (
+                    f"{bullet}Bitcoin: ${btc_data.current_price:,.2f} ({btc_change:+.2f}%)\n"
+                    f"{bullet}Ethereum: ${eth_data.current_price:,.2f} ({eth_change:+.2f}%)\n"
+                    f"{bullet}Total Market Cap: {market_change:+.2f}% (24h)\n\n"
+                )
+                
+                # Add recent news if found
+                if news_headlines:
+                    analysis += f"📰 **Recent News Impact:**\n"
+                    for headline in news_headlines[:3]:  # Top 3 headlines
+                        analysis += f"{bullet}[{headline['title']}]({headline['url']})\n"
+                    analysis += "\n"
                 
                 # Positive factors
                 analysis += f"🔍 **Driving Factors:**\n"
@@ -791,20 +852,22 @@ class CoinGeckoMCPClient:
                 analysis += f"• **Technical Breakout**: Price breaking through key resistance levels\n"
                 analysis += f"• **Fundamental Growth**: Improving technology and use case adoption\n\n"
                 
-                analysis += f"💡 **Insight**: Positive momentum often attracts more buyers, but be cautious of overextension."
-            
-            return {
-                "answer": analysis,
-                "source": "market_analysis",
-                "error": False,
-                "data": {
-                    "btc_change": btc_change,
-                    "eth_change": eth_change,
-                    "market_change": market_change,
-                    "condition": condition,
-                    "direction": direction
+                analysis += f"💡 **Insight**: Positive market momentum may attract more investors."
+                
+                # Normalize and return
+                analysis = unicodedata.normalize("NFKD", analysis)
+
+                return {
+                    "answer": analysis,
+                    "data": {
+                        "btc": btc_data,
+                        "eth": eth_data,
+                        "market": market_data,
+                        "news": news_headlines
+                    },
+                    "source": "market_analysis",
+                    "error": False
                 }
-            }
             
         except Exception as e:
             logger.error(f"Market analysis failed: {e}")
@@ -975,16 +1038,157 @@ class CoinGeckoMCPClient:
     def _parse_historical_data(self, data: Dict[str, Any], coin_id: str) -> HistoricalData:
         """Parse historical data from response."""
         try:
-                        from datetime import datetime
-                        prices = [HistoricalPrice(timestamp=datetime.fromtimestamp(p[0]/1000), price=p[1]) for p in data.get('prices', [])]
-                        market_caps = [HistoricalPrice(timestamp=datetime.fromtimestamp(m[0]/1000), price=m[1]) for m in data.get('market_caps', [])]
-                        volumes = [HistoricalPrice(timestamp=datetime.fromtimestamp(v[0]/1000), price=v[1]) for v in data.get('total_volumes', [])]
-                        return HistoricalData(
-                            coin_id=coin_id,
-                            prices=prices,
-                            market_caps=market_caps,
-                            total_volumes=volumes
-                        )
+            from datetime import datetime
+            prices = [HistoricalPrice(timestamp=datetime.fromtimestamp(p[0]/1000), price=p[1]) for p in data.get('prices', [])]
+            market_caps = [HistoricalPrice(timestamp=datetime.fromtimestamp(m[0]/1000), price=m[1]) for m in data.get('market_caps', [])]
+            volumes = [HistoricalPrice(timestamp=datetime.fromtimestamp(v[0]/1000), price=v[1]) for v in data.get('total_volumes', [])]
+            return HistoricalData(
+                coin_id=coin_id,
+                prices=prices,
+                market_caps=market_caps,
+                total_volumes=volumes
+            )
         except Exception as e:
             logger.error(f"Error parsing historical data: {e}")
-            raise MCPInvalidResponseError(f"Failed to parse historical data: {e}") 
+            raise MCPInvalidResponseError(f"Failed to parse historical data: {e}")
+    
+    async def _fetch_crypto_news(self, limit: int = 5):
+        """Fetch latest crypto news headlines from CoinDesk RSS."""
+        rss_url = "https://www.coindesk.com/arc/outboundfeeds/rss/?outputType=xml"
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(rss_url, timeout=10) as resp:
+                    if resp.status == 200:
+                        text = await resp.text()
+                        root = ET.fromstring(text)
+                        channel = root.find('channel')
+                        items = channel.findall('item') if channel is not None else []
+                        headlines = []
+                        for item in items[:limit]:
+                            title = item.findtext('title', default='')
+                            link = item.findtext('link', default='')
+                            if title and link:
+                                headlines.append((title, link))
+                        return headlines
+        except Exception as e:
+            logger.error(f"Failed to fetch crypto news RSS: {e}")
+        return []
+
+    async def _search_crypto_news_web(self, direction: str, question: str) -> List[Dict[str, str]]:
+        """Search web for recent crypto news related to market movement."""
+        try:
+            # Build search query based on direction and question
+            if direction == "down":
+                search_terms = ["crypto market crash", "bitcoin dump", "cryptocurrency decline", "crypto news today"]
+            else:
+                search_terms = ["crypto market rally", "bitcoin pump", "cryptocurrency surge", "crypto news today"]
+            
+            # Extract specific coins from question for targeted search
+            question_lower = question.lower()
+            specific_coins = []
+            coin_keywords = {
+                'bitcoin': 'bitcoin', 'btc': 'bitcoin',
+                'ethereum': 'ethereum', 'eth': 'ethereum', 
+                'solana': 'solana', 'sol': 'solana',
+                'cardano': 'cardano', 'ada': 'cardano',
+                'polkadot': 'polkadot', 'dot': 'polkadot',
+                'chainlink': 'chainlink', 'link': 'chainlink',
+                'polygon': 'polygon', 'matic': 'polygon'
+            }
+            
+            for keyword, coin_name in coin_keywords.items():
+                if keyword in question_lower:
+                    specific_coins.append(coin_name)
+            
+            # Use first search term + specific coin if found
+            search_query = search_terms[0]
+            if specific_coins:
+                search_query = f"{specific_coins[0]} {search_terms[0]}"
+            
+            # Simple web search using DuckDuckGo or Google News RSS
+            # For now, return CoinDesk headlines as they're crypto-focused
+            headlines = await self._fetch_crypto_news(limit=5)
+            
+            # Convert to expected format
+            news_results = []
+            for title, url in headlines:
+                # Filter for relevant keywords
+                title_lower = title.lower()
+                if any(term in title_lower for term in ['bitcoin', 'crypto', 'ethereum', 'market', 'price']):
+                    news_results.append({
+                        'title': title,
+                        'url': url,
+                        'relevance': 'high' if any(coin in title_lower for coin in specific_coins) else 'medium'
+                    })
+            
+            return news_results
+            
+        except Exception as e:
+            logger.error(f"Web news search failed: {e}")
+            return []
+
+    def _get_comprehensive_coin_mapping(self) -> Dict[str, str]:
+        """Get comprehensive mapping of coin symbols/names to CoinGecko IDs."""
+        return {
+            # Major coins
+            "bitcoin": "bitcoin", "btc": "bitcoin",
+            "ethereum": "ethereum", "eth": "ethereum",
+            "tether": "tether", "usdt": "tether",
+            "solana": "solana", "sol": "solana",
+            "bnb": "binancecoin", "binance": "binancecoin",
+            "xrp": "ripple", "ripple": "ripple",
+            "usdc": "usd-coin", "usd-coin": "usd-coin",
+            "cardano": "cardano", "ada": "cardano",
+            "avalanche": "avalanche-2", "avax": "avalanche-2",
+            "dogecoin": "dogecoin", "doge": "dogecoin",
+            "tron": "tron", "trx": "tron",
+            "polkadot": "polkadot", "dot": "polkadot",
+            "polygon": "matic-network", "matic": "matic-network",
+            "chainlink": "chainlink", "link": "chainlink",
+            "litecoin": "litecoin", "ltc": "litecoin",
+            "bitcoin-cash": "bitcoin-cash", "bch": "bitcoin-cash",
+            "near": "near", "near-protocol": "near",
+            "uniswap": "uniswap", "uni": "uniswap",
+            "leo": "leo-token", "leo-token": "leo-token",
+            "cosmos": "cosmos", "atom": "cosmos",
+            "ethereum-classic": "ethereum-classic", "etc": "ethereum-classic",
+            "monero": "monero", "xmr": "monero",
+            "stellar": "stellar", "xlm": "stellar",
+            "algorand": "algorand", "algo": "algorand",
+            "vechain": "vechain", "vet": "vechain",
+            "filecoin": "filecoin", "fil": "filecoin",
+            "hedera": "hedera-hashgraph", "hbar": "hedera-hashgraph",
+            "internet-computer": "internet-computer", "icp": "internet-computer",
+            "sandbox": "the-sandbox", "sand": "the-sandbox",
+            "mana": "decentraland", "decentraland": "decentraland",
+            "aave": "aave", "lend": "aave",
+            "maker": "maker", "mkr": "maker",
+            "compound": "compound-governance-token", "comp": "compound-governance-token",
+            "sushi": "sushi", "sushiswap": "sushi",
+            "curve": "curve-dao-token", "crv": "curve-dao-token",
+            "1inch": "1inch", "1inch-network": "1inch",
+            "yearn": "yearn-finance", "yfi": "yearn-finance",
+            
+            # New/trending coins
+            "shiba": "shiba-inu", "shib": "shiba-inu",
+            "pepe": "pepe", "pepecoin": "pepe",
+            "bonk": "bonk", "bonk-coin": "bonk",
+            "dogwifhat": "dogwifcoin", "wif": "dogwifcoin",
+            "floki": "floki", "floki-inu": "floki",
+            "brett": "brett", "base-brett": "brett",
+            "jupiter": "jupiter-exchange-solana", "jup": "jupiter-exchange-solana",
+            "pyth": "pyth-network", "pyth-network": "pyth-network",
+            "jito": "jito-governance-token", "jto": "jito-governance-token",
+            
+            # Layer 2s
+            "arbitrum": "arbitrum", "arb": "arbitrum",
+            "optimism": "optimism", "op": "optimism",
+            "immutable": "immutable-x", "imx": "immutable-x",
+            "loopring": "loopring", "lrc": "loopring",
+            
+            # DeFi tokens
+            "pancakeswap": "pancakeswap-token", "cake": "pancakeswap-token",
+            "thorchain": "thorchain", "rune": "thorchain",
+            "raydium": "raydium", "ray": "raydium",
+            "serum": "serum", "srm": "serum"
+        } 
